@@ -1,0 +1,32 @@
+# fly.toml for the backend (FastAPI + aiortc + xAI bridge).
+#
+# `app` must be globally unique on Fly — rename it before deploying, e.g.:
+#   fly launch --no-deploy   (from inside backend/, will offer to generate/rename this)
+# or just edit the line below by hand.
+#
+# Secrets (XAI_API_KEY) are deliberately NOT in this file — set them with
+# `fly secrets set`, see README.md.
+#
+# Note: ICE is STUN-only right now, no TURN relay. See README.md's
+# "Deploying to Fly.io" section for what that means for audio.
+
+app = "fullduplex-voice-backend"
+primary_region = "sjc"
+
+[build]
+
+[env]
+PORT = "8000"
+
+[http_service]
+internal_port = 8000
+force_https = true
+auto_stop_machines = true
+auto_start_machines = true
+min_machines_running = 0
+processes = ["app"]
+
+[[vm]]
+memory = "512mb"
+cpu_kind = "shared"
+cpus = 1

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Grok Full-Duplex Voice — WebRTC POC</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="app">
+    <header>
+      <h1>🎙️ Grok Full-Duplex Voice <span class="badge">WebRTC POC</span></h1>
+      <p class="sub">Browser mic ⇄ WebRTC ⇄ backend bridge ⇄ xAI Grok Voice Agent (WebSocket)</p>
+    </header>
+
+    <section class="config">
+      <label>
+        Voice
+        <input id="voice" type="text" value="eve" />
+      </label>
+      <label class="grow">
+        Instructions
+        <input id="instructions" type="text" value="You are a helpful, friendly voice assistant. Keep replies concise." />
+      </label>
+    </section>
+
+    <section class="controls">
+      <button id="connectBtn">Connect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <button id="muteBtn" disabled>Mute mic</button>
+      <span id="status" class="status idle">idle</span>
+    </section>
+
+    <audio id="remoteAudio" autoplay playsinline></audio>
+
+    <section class="transcript">
+      <h2>Live events</h2>
+      <div id="log" class="log"></div>
+    </section>
+  </main>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

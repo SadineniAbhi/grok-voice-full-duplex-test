@@ -1,0 +1,27 @@
+# fly.toml for the frontend (static nginx WebRTC client).
+#
+# `app` must be globally unique on Fly — rename before deploying (see
+# backend/fly.toml for how). Deploy the backend FIRST, then set BACKEND_URL
+# below to its https://<backend-app>.fly.dev URL before deploying this one.
+
+app = "fullduplex-voice-frontend"
+primary_region = "sjc"
+
+[build]
+
+[env]
+PORT = "80"
+BACKEND_URL = "https://fullduplex-voice-backend.fly.dev"
+
+[http_service]
+internal_port = 80
+force_https = true
+auto_stop_machines = true
+auto_start_machines = true
+min_machines_running = 0
+processes = ["app"]
+
+[[vm]]
+memory = "256mb"
+cpu_kind = "shared"
+cpus = 1

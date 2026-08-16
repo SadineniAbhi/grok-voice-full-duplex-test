@@ -1,0 +1,22 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - XAI_API_KEY=${XAI_API_KEY:?set XAI_API_KEY in your .env}
+      - XAI_REALTIME_URL=${XAI_REALTIME_URL:-wss://api.x.ai/v1/realtime?model=grok-voice-latest}
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    environment:
+      # URL the *browser* uses to reach the backend. localhost:8000 works
+      # when everything runs on your machine; change it if you deploy the
+      # two containers to different hosts.
+      - BACKEND_URL=${BACKEND_URL:-http://localhost:8000}
+    depends_on:
+      - backend
+    restart: unless-stopped

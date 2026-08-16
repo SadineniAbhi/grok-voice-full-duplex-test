@@ -1,0 +1,540 @@
+<title>WebRTC for REST People</title>
+
+<article>
+
+<header class="masthead">
+  <p class="eyebrow">Field notes · from your own Grok voice POC</p>
+  <h1>WebRTC, explained to someone who thinks in endpoints</h1>
+  <p class="dek">
+    You already understand this system — you built it. This just labels
+    the parts. Every diagram below uses the actual backend, the actual
+    <code>/offer</code> route, and one real log line from your own
+    <code>docker compose logs</code>.
+  </p>
+</header>
+
+<section class="block">
+  <p class="eyebrow">01 · the mental model</p>
+  <h2>REST gives you a call. WebRTC gives you a phone line.</h2>
+  <p>
+    A REST API is stateless by design: the client asks, the server answers,
+    the connection closes. Nothing is kept open between requests — that's
+    the whole appeal. WebRTC throws that out for one reason: voice and
+    video can't be a request/response cycle. Grok needs to keep listening
+    while it's talking, and you need to keep hearing it the instant it
+    starts. So WebRTC opens a connection once and keeps it alive — audio
+    just flows, continuously, in both directions — for as long as the call
+    lasts.
+  </p>
+  <p>
+    That leaves one problem your REST instincts won't have a shortcut for:
+    <strong>two strangers on the open internet, each usually behind a
+    router doing NAT, have to find a direct path to each other</strong> —
+    with no server relaying every packet in between. That handshake is
+    what the rest of this page is about.
+  </p>
+
+  <div class="compare" role="table" aria-label="REST concept mapped to its WebRTC equivalent">
+    <div class="compare-row compare-head" role="row">
+      <span role="columnheader">In REST, you'd call it…</span>
+      <span role="columnheader">In WebRTC, it's…</span>
+    </div>
+    <div class="compare-row" role="row">
+      <span role="cell">a request</span>
+      <span role="cell">an <strong>SDP offer</strong> — one message describing what you can send/receive</span>
+    </div>
+    <div class="compare-row" role="row">
+      <span role="cell">a response</span>
+      <span role="cell">an <strong>SDP answer</strong> — the other side's matching description</span>
+    </div>
+    <div class="compare-row" role="row">
+      <span role="cell">the connection itself</span>
+      <span role="cell">the <strong>RTCPeerConnection</strong> — stays open for the whole call, not one exchange</span>
+    </div>
+    <div class="compare-row" role="row">
+      <span role="cell">DNS + routing, handled for you</span>
+      <span role="cell"><strong>ICE</strong> — the two sides have to work this part out themselves</span>
+    </div>
+    <div class="compare-row" role="row">
+      <span role="cell">a load balancer you didn't have to think about</span>
+      <span role="cell">a <strong>TURN server</strong> — you very much have to think about this one</span>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <p class="eyebrow">02 · signaling</p>
+  <h2>The one part that <em>does</em> look like a REST call</h2>
+  <p>
+    Signaling — trading that offer and answer — is the part of WebRTC
+    that's genuinely familiar. In your project it's a single
+    <code>POST /offer</code>. Nothing exotic: browser sends SDP, backend
+    creates an <code>RTCPeerConnection</code>, backend sends SDP back.
+  </p>
+
+  <div class="diagram-panel">
+    <pre class="mermaid">
+sequenceDiagram
+    participant B as Browser
+    participant S as backend/main.py
+    participant X as xAI Grok Voice (WebSocket)
+
+    B->>B: getUserMedia() — grab the mic
+    B->>B: createOffer() — "here's what I can send/receive"
+    B->>S: POST /offer { sdp, type }
+    S->>X: connect wss://api.x.ai/v1/realtime + session.update
+    S->>S: RTCPeerConnection + createAnswer()
+    S-->>B: 200 OK { sdp, type }
+    B->>B: setRemoteDescription(answer)
+    Note over B,S: Signaling is done here.<br/>Audio hasn't moved yet — ICE decides <em>how</em> it will.
+    </pre>
+  </div>
+
+  <p>
+    Notice what's <em>not</em> in that exchange: the actual audio. SDP is
+    metadata — codecs, media types, and (critically) a first batch of
+    network addresses each side thinks it might be reachable at. The
+    audio itself takes a separate, parallel path that the next section
+    covers.
+  </p>
+</section>
+
+<section class="block">
+  <p class="eyebrow">03 · ICE candidates</p>
+  <h2>An ICE candidate is just "try me at this address"</h2>
+  <p>
+    Once signaling hands each side the other's SDP, both peers start
+    gathering <strong>candidates</strong> — <code>ip:port:protocol</code>
+    triples they might be reachable at — and offering them to each other.
+    Every candidate falls into one of three kinds, and they're gathered in
+    roughly this order:
+  </p>
+
+  <div class="candidate-table" role="table" aria-label="The three ICE candidate types">
+    <div class="ct-row ct-head" role="row">
+      <span role="columnheader">Type</span>
+      <span role="columnheader">What it actually is</span>
+      <span role="columnheader">Works when…</span>
+    </div>
+    <div class="ct-row" role="row" data-kind="host">
+      <span class="ct-tag" role="cell">Host</span>
+      <span role="cell">The address on your own network interface. Free, no server needed to find it.</span>
+      <span role="cell">Both peers are on the same LAN/Docker network — never across the open internet.</span>
+    </div>
+    <div class="ct-row" role="row" data-kind="srflx">
+      <span class="ct-tag" role="cell">Server-reflexive<br /><span class="ct-sub">(via STUN)</span></span>
+      <span role="cell">Your public IP:port, as seen from outside — a STUN server just echoes back what address your packet arrived from.</span>
+      <span role="cell">Your router's NAT allows direct inbound — true for most home networks, false for most cloud platforms.</span>
+    </div>
+    <div class="ct-row" role="row" data-kind="relay">
+      <span class="ct-tag" role="cell">Relay<br /><span class="ct-sub">(via TURN)</span></span>
+      <span role="cell">An address <em>on the TURN server itself</em>, which forwards every packet between the two peers.</span>
+      <span role="cell">Always — because both sides only ever make <em>outbound</em> connections to it. This is the fallback of last resort, and it's slower/costs bandwidth.</span>
+    </div>
+  </div>
+
+  <p>
+    Both peers then try every combination of their own candidates against
+    the other side's — a "connectivity check" per pair — and use
+    whichever pair actually connects first. This is <strong>the real
+    log</strong> from your backend doing exactly that, mid-call:
+  </p>
+
+  <div class="log-panel" role="group" aria-label="Annotated real ICE log from this project">
+    <pre><code><span class="log-fail">Check CandidatePair(172.19.0.2:58087 → 192.168.215.236:34915)  WAITING → FAILED</span>
+<span class="log-fail">Check CandidatePair(172.19.0.2:58087 → 106.192.41.119:58466)   WAITING → FAILED</span>
+<span class="log-fail">Check CandidatePair(172.19.0.2:58087 → 106.192.41.119:34915)   WAITING → FAILED</span>
+<span class="log-ok">Check CandidatePair(172.19.0.2:58087 → 172.19.0.1:58466)      IN_PROGRESS → SUCCEEDED</span>
+<span class="log-note">ICE completed</span></code></pre>
+    <p class="log-caption">
+      Three pairs die, one lives — and that's a <em>successful</em> call.
+      This is normal. ICE is built to throw several addresses at the wall
+      in parallel and keep whichever sticks, not to guess right the first
+      time.
+    </p>
+  </div>
+</section>
+
+<section class="block">
+  <p class="eyebrow">04 · STUN vs TURN, without the acronyms</p>
+  <h2>One tells you your address. The other carries your mail.</h2>
+
+  <div class="analogy-grid">
+    <div class="analogy-card" data-kind="stun">
+      <p class="ct-tag">STUN</p>
+      <p class="analogy-line">"What do I look like from outside?"</p>
+      <p>
+        A STUN server's entire job is to receive a packet and reply
+        <em>"it arrived from 106.192.41.119:58466."</em> That's it — no
+        relaying, no ongoing role in the call. It exists purely so a peer
+        behind ordinary NAT can learn its own public address to offer as
+        a candidate. Cheap to run, cheap to use, and it's why the default
+        <code>stun:stun.l.google.com:19302</code> in your <code>app.js</code>
+        was enough for local testing.
+      </p>
+    </div>
+    <div class="analogy-card" data-kind="turn">
+      <p class="ct-tag">TURN</p>
+      <p class="analogy-line">"Fine — send it here, I'll pass it along."</p>
+      <p>
+        A TURN server is a full-time relay: both peers open a connection
+        <em>to it</em>, and it forwards every audio packet between them for
+        the whole call. Nobody needs inbound reachability, because nobody
+        is being connected <em>to</em> directly — they're both just
+        talking to the relay. That's the entire reason it fixes Railway:
+        your backend there has no public UDP ingress, so the relay is the
+        only path in.
+      </p>
+    </div>
+  </div>
+
+  <div class="callout">
+    <p class="ct-tag">In this project</p>
+    <p>
+      <code>ICE_SERVERS_JSON</code> on your backend is a plain list of
+      these two server types. It's read once, in
+      <code>backend/ice_servers.py</code>, and served straight back out at
+      <code>GET /ice-servers</code> — the browser fetches that same list
+      instead of hardcoding its own, so backend and frontend always agree
+      on which STUN/TURN servers to try. Locally, STUN alone connects
+      fine (you're one hop away, on one machine). Deployed to a host
+      with no inbound UDP, only the relay candidate will ever succeed —
+      so without a TURN entry there, ICE has nothing left to try and the
+      call goes silent.
+    </p>
+  </div>
+</section>
+
+<section class="block glossary-block">
+  <p class="eyebrow">05 · cheat sheet</p>
+  <h2>Six terms, translated</h2>
+  <dl class="glossary">
+    <div class="g-row"><dt>SDP</dt><dd>Session Description Protocol — the text blob describing codecs, media types, and candidates. Think: the body of your offer/answer request.</dd></div>
+    <div class="g-row"><dt>ICE</dt><dd>Interactive Connectivity Establishment — the whole process of gathering candidates and testing pairs until one connects.</dd></div>
+    <div class="g-row"><dt>Candidate</dt><dd>One <code>ip:port:protocol</code> a peer offers as a way to reach it. Host, server-reflexive, or relay.</dd></div>
+    <div class="g-row"><dt>STUN</dt><dd>A server that tells you your own public address. Doesn't touch your media traffic.</dd></div>
+    <div class="g-row"><dt>TURN</dt><dd>A server that relays your media traffic. The only option when direct/reflexive paths are blocked.</dd></div>
+    <div class="g-row"><dt>RTCPeerConnection</dt><dd>The object, on each side, that owns the whole call — signaling state, ICE candidates, and the actual media tracks.</dd></div>
+  </dl>
+</section>
+
+<footer class="colophon">
+  <p>Written against <code>fullduplex/backend</code> as it stood after the Railway/TURN change — Aug 16, 2026.</p>
+</footer>
+
+</article>
+
+<style>
+  @font-face {
+    font-family: "SysMono";
+    src: local("JetBrains Mono"), local("SF Mono"), local("Cascadia Code");
+  }
+
+  :root {
+    --bg: #eef1f6;
+    --surface: #ffffff;
+    --surface-2: #e4e9f1;
+    --ink: #12161f;
+    --ink-muted: #4b5568;
+    --ink-faint: #7a8496;
+    --border: #d3dae5;
+    --accent: #0e8fa0;
+    --accent-ink: #ffffff;
+    --accent-soft: #d7eef1;
+    --ok: #1f8a5f;
+    --ok-soft: #dcf3e8;
+    --relay: #b96a1f;
+    --relay-soft: #f5e3cf;
+    --fail: #b0392f;
+    --fail-soft: #f6dcd9;
+    --shadow: 0 1px 2px rgba(20, 30, 50, 0.06), 0 8px 24px -12px rgba(20, 30, 50, 0.16);
+    --font-mono: "SysMono", ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Consolas, monospace;
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0a0e15;
+      --surface: #121826;
+      --surface-2: #182031;
+      --ink: #e7ecf3;
+      --ink-muted: #98a2b8;
+      --ink-faint: #6b7488;
+      --border: #263047;
+      --accent: #55d6e6;
+      --accent-ink: #06222a;
+      --accent-soft: #123138;
+      --ok: #52dd9c;
+      --ok-soft: #133327;
+      --relay: #e8a15a;
+      --relay-soft: #362512;
+      --fail: #f18b7f;
+      --fail-soft: #3a1a17;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px -16px rgba(0, 0, 0, 0.6);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0a0e15; --surface: #121826; --surface-2: #182031;
+    --ink: #e7ecf3; --ink-muted: #98a2b8; --ink-faint: #6b7488; --border: #263047;
+    --accent: #55d6e6; --accent-ink: #06222a; --accent-soft: #123138;
+    --ok: #52dd9c; --ok-soft: #133327;
+    --relay: #e8a15a; --relay-soft: #362512;
+    --fail: #f18b7f; --fail-soft: #3a1a17;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px -16px rgba(0, 0, 0, 0.6);
+  }
+  :root[data-theme="light"] {
+    --bg: #eef1f6; --surface: #ffffff; --surface-2: #e4e9f1;
+    --ink: #12161f; --ink-muted: #4b5568; --ink-faint: #7a8496; --border: #d3dae5;
+    --accent: #0e8fa0; --accent-ink: #ffffff; --accent-soft: #d7eef1;
+    --ok: #1f8a5f; --ok-soft: #dcf3e8;
+    --relay: #b96a1f; --relay-soft: #f5e3cf;
+    --fail: #b0392f; --fail-soft: #f6dcd9;
+    --shadow: 0 1px 2px rgba(20, 30, 50, 0.06), 0 8px 24px -12px rgba(20, 30, 50, 0.16);
+  }
+
+  * { box-sizing: border-box; }
+  html { color-scheme: light dark; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  article {
+    max-width: 46rem;
+    margin: 0 auto;
+    padding: 4.5rem 1.5rem 6rem;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.1em 0.4em;
+  }
+
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 0.6rem;
+    font-weight: 600;
+  }
+
+  .masthead { margin-bottom: 3.5rem; }
+  .masthead h1 {
+    font-size: clamp(1.9rem, 4.4vw, 2.6rem);
+    line-height: 1.14;
+    letter-spacing: -0.01em;
+    margin: 0 0 1.1rem;
+    text-wrap: balance;
+  }
+  .dek {
+    font-size: 1.09rem;
+    line-height: 1.6;
+    color: var(--ink-muted);
+    max-width: 40rem;
+    margin: 0;
+  }
+
+  .block { margin: 3.6rem 0; }
+  .block h2 {
+    font-size: 1.5rem;
+    line-height: 1.28;
+    letter-spacing: -0.005em;
+    margin: 0 0 1rem;
+    text-wrap: balance;
+  }
+  .block p { line-height: 1.7; font-size: 1rem; margin: 0 0 1.1rem; max-width: 42rem; }
+  .block p:last-child { margin-bottom: 0; }
+  .block em { color: var(--ink); font-style: italic; }
+  .block strong { font-weight: 650; }
+
+  /* --- REST/WebRTC comparison --- */
+  .compare {
+    margin-top: 1.6rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  .compare-row {
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.3fr);
+    gap: 1rem;
+    padding: 0.85rem 1.1rem;
+    border-top: 1px solid var(--border);
+    font-size: 0.93rem;
+    line-height: 1.5;
+  }
+  .compare-row:first-child { border-top: none; }
+  .compare-head {
+    background: var(--surface-2);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--ink-faint);
+  }
+  .compare-row:not(.compare-head) > span:first-child { color: var(--ink-muted); font-family: var(--font-mono); font-size: 0.85rem; }
+
+  /* --- diagram / mermaid panel --- */
+  .diagram-panel {
+    margin: 1.8rem -0.5rem;
+    padding: 1.4rem 1rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    overflow-x: auto;
+  }
+  .diagram-panel pre.mermaid { margin: 0; display: flex; justify-content: center; }
+
+  /* --- candidate type table --- */
+  .candidate-table {
+    margin: 1.6rem 0 1.8rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  .ct-row {
+    display: grid;
+    grid-template-columns: 9rem minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 1rem;
+    padding: 0.95rem 1.1rem;
+    border-top: 1px solid var(--border);
+    align-items: start;
+  }
+  .ct-row:first-child { border-top: none; }
+  .ct-head {
+    background: var(--surface-2);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--ink-faint);
+  }
+  .ct-row:not(.ct-head) span:not(.ct-tag) { font-size: 0.9rem; line-height: 1.5; color: var(--ink-muted); }
+  .ct-sub { font-size: 0.72em; font-weight: 400; opacity: 0.75; }
+
+  .ct-tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 700;
+    padding: 0.2rem 0.55rem;
+    border-radius: 6px;
+    width: fit-content;
+    line-height: 1.4;
+  }
+  [data-kind="host"] .ct-tag { background: var(--surface-2); color: var(--ink-muted); border: 1px solid var(--border); }
+  [data-kind="srflx"] .ct-tag { background: var(--accent-soft); color: var(--accent); }
+  [data-kind="relay"] .ct-tag { background: var(--relay-soft); color: var(--relay); }
+
+  /* --- log panel --- */
+  .log-panel {
+    margin: 1.6rem 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .log-panel pre {
+    margin: 0;
+    padding: 1.1rem 1.2rem;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    line-height: 1.85;
+    background: var(--surface-2);
+  }
+  .log-fail { color: var(--fail); }
+  .log-ok { color: var(--ok); font-weight: 600; }
+  .log-note { color: var(--ink-faint); font-style: italic; }
+  .log-caption {
+    margin: 0 !important;
+    padding: 0.85rem 1.2rem;
+    font-size: 0.88rem !important;
+    color: var(--ink-muted);
+    max-width: none !important;
+  }
+
+  /* --- STUN/TURN analogy cards --- */
+  .analogy-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 1rem;
+    margin: 1.6rem 0;
+  }
+  .analogy-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.3rem 1.4rem;
+    box-shadow: var(--shadow);
+  }
+  .analogy-card .ct-tag { margin-bottom: 0.7rem; }
+  [data-kind="stun"] .ct-tag { background: var(--accent-soft); color: var(--accent); }
+  [data-kind="turn"] .ct-tag { background: var(--relay-soft); color: var(--relay); }
+  .analogy-line {
+    font-size: 1.05rem;
+    font-weight: 600;
+    line-height: 1.4;
+    margin: 0 0 0.7rem !important;
+    text-wrap: balance;
+  }
+  .analogy-card p:not(.ct-tag):not(.analogy-line) { font-size: 0.92rem; color: var(--ink-muted); margin: 0 !important; max-width: none !important; }
+
+  .callout {
+    margin-top: 1.6rem;
+    padding: 1.3rem 1.4rem;
+    border-radius: 12px;
+    background: var(--ok-soft);
+    border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--border));
+  }
+  .callout .ct-tag { background: transparent; color: var(--ok); padding-left: 0; margin-bottom: 0.5rem; }
+  .callout p:not(.ct-tag) { font-size: 0.93rem; color: var(--ink); margin: 0 !important; max-width: none !important; }
+
+  /* --- glossary --- */
+  .glossary { margin: 1.6rem 0 0; display: flex; flex-direction: column; }
+  .g-row {
+    display: grid;
+    grid-template-columns: 11rem minmax(0, 1fr);
+    gap: 1.2rem;
+    padding: 0.9rem 0;
+    border-top: 1px solid var(--border);
+  }
+  .g-row:first-child { border-top: none; }
+  .g-row dt { font-family: var(--font-mono); font-weight: 700; font-size: 0.9rem; color: var(--accent); margin: 0; }
+  .g-row dd { margin: 0; font-size: 0.93rem; line-height: 1.55; color: var(--ink-muted); }
+
+  .colophon {
+    margin-top: 4rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--ink-faint);
+  }
+
+  @media (max-width: 640px) {
+    .compare-row, .ct-row, .g-row { grid-template-columns: 1fr; gap: 0.3rem; }
+    .g-row dt { color: var(--accent); }
+    article { padding: 3rem 1.1rem 4rem; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+</style>
