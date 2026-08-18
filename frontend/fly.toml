@@ -4,14 +4,14 @@
 # backend/fly.toml for how). Deploy the backend FIRST, then set BACKEND_URL
 # below to its https://<backend-app>.fly.dev URL before deploying this one.
 
-app = "fullduplex-voice-frontend"
+app = "gemini-fullduplex-voice-frontend"
 primary_region = "sjc"
 
 [build]
 
 [env]
 PORT = "80"
-BACKEND_URL = "https://fullduplex-voice-backend.fly.dev"
+BACKEND_URL = "https://gemini-fullduplex-voice-backend.fly.dev"
 
 [http_service]
 internal_port = 80

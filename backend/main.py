@@ -1,13 +1,13 @@
 """
 FastAPI signaling + media-bridge server.
 
-Browser <--WebRTC--> this server <--WebSocket--> xAI Grok Voice Agent API
+Browser <--WebRTC--> this server <--WebSocket--> Google Gemini Live API
 
-One POST /offer = one call: we spin up an RTCPeerConnection, an
-XAIVoiceSession, wire the browser's mic track into xAI and xAI's spoken
-audio back out as a WebRTC track, and (if the browser opened an "events"
-data channel) relay every non-audio server event (transcripts, tool calls,
-errors, ...) to the browser as JSON.
+One POST /offer = one call: we spin up an RTCPeerConnection, a
+GeminiVoiceSession, wire the browser's mic track into Gemini and Gemini's
+spoken audio back out as a WebRTC track, and (if the browser opened an
+"events" data channel) relay every non-audio server event (transcripts,
+tool calls, errors, ...) to the browser as JSON.
 """
 from __future__ import annotations
 
@@ -25,13 +25,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from audio_track import XAIAudioTrack
-from xai_bridge import XAIVoiceSession
+from audio_track import GeminiAudioTrack
+from gemini_bridge import GeminiVoiceSession
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("backend")
 
-INPUT_RATE = 24000  # PCM rate we ask both the mic path and xAI to use
+# Gemini Live is asymmetric, unlike xAI: it requires 16kHz PCM16 on the way
+# in and always sends 24kHz PCM16 back out. Both get resampled to/from
+# WebRTC's standard 48kHz clock rate.
+MIC_INPUT_RATE = 16000  # rate we resample the browser's mic audio to before sending to Gemini
+GEMINI_OUTPUT_RATE = 24000  # rate Gemini's spoken audio comes back at
 
 # STUN only for now -- no TURN relay configured. Fine for local/LAN testing
 # and any deployment where the backend has real inbound UDP reachability;
@@ -39,7 +43,7 @@ INPUT_RATE = 24000  # PCM rate we ask both the mic path and xAI to use
 # extra UDP setup) -- see README.md if/when that's needed again.
 ICE_SERVERS = [{"urls": "stun:stun.l.google.com:19302"}]
 
-app = FastAPI(title="Grok Full-Duplex Voice POC")
+app = FastAPI(title="Gemini Full-Duplex Voice POC")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -59,7 +63,7 @@ class OfferBody(BaseModel):
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "xai_api_key_configured": bool(os.environ.get("XAI_API_KEY"))}
+    return {"ok": True, "gemini_api_key_configured": bool(os.environ.get("GEMINI_API_KEY"))}
 
 
 @app.get("/ice-servers")
@@ -71,8 +75,8 @@ async def ice_servers():
 
 @app.post("/offer")
 async def offer(body: OfferBody):
-    if not os.environ.get("XAI_API_KEY"):
-        raise HTTPException(500, "XAI_API_KEY is not configured on the backend (.env)")
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise HTTPException(500, "GEMINI_API_KEY is not configured on the backend (.env)")
 
     call_id = str(uuid.uuid4())[:8]
     logger.info("[%s] new call", call_id)
@@ -82,15 +86,15 @@ async def offer(body: OfferBody):
     )
     pcs.add(pc)
 
-    session = XAIVoiceSession(
+    session = GeminiVoiceSession(
         instructions=body.instructions or "You are a helpful, friendly voice assistant. Keep replies concise.",
-        voice=body.voice or "eve",
-        input_rate=INPUT_RATE,
-        output_rate=INPUT_RATE,
+        voice=body.voice or "Puck",
+        input_rate=MIC_INPUT_RATE,
+        output_rate=GEMINI_OUTPUT_RATE,
     )
     await session.connect()
 
-    mic_resampler = av.AudioResampler(format="s16", layout="mono", rate=INPUT_RATE)
+    mic_resampler = av.AudioResampler(format="s16", layout="mono", rate=MIC_INPUT_RATE)
 
     async def forward_mic_audio(track: MediaStreamTrack):
         try:
@@ -134,7 +138,7 @@ async def offer(body: OfferBody):
             await pc.close()
             pcs.discard(pc)
 
-    pc.addTrack(XAIAudioTrack(session, source_rate=INPUT_RATE))
+    pc.addTrack(GeminiAudioTrack(session, source_rate=GEMINI_OUTPUT_RATE))
 
     await pc.setRemoteDescription(RTCSessionDescription(sdp=body.sdp, type=body.type))
     answer = await pc.createAnswer()

@@ -4,8 +4,9 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - XAI_API_KEY=${XAI_API_KEY:?set XAI_API_KEY in your .env}
-      - XAI_REALTIME_URL=${XAI_REALTIME_URL:-wss://api.x.ai/v1/realtime?model=grok-voice-latest}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:?set GEMINI_API_KEY in your .env}
+      - GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-models/gemini-2.0-flash-live-001}
+      - GEMINI_LIVE_URL=${GEMINI_LIVE_URL:-wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent}
     restart: unless-stopped
 
   frontend:

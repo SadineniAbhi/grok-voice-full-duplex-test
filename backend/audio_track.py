@@ -1,6 +1,6 @@
 """
 aiortc MediaStreamTrack that turns the PCM16 audio chunks coming back from
-an XAIVoiceSession into a real-time-paced WebRTC audio track the browser
+a GeminiVoiceSession into a real-time-paced WebRTC audio track the browser
 can play.
 """
 from __future__ import annotations
@@ -13,17 +13,17 @@ import av
 import numpy as np
 from aiortc.mediastreams import MediaStreamTrack
 
-from xai_bridge import XAIVoiceSession
+from gemini_bridge import GeminiVoiceSession
 
 OUTPUT_SAMPLE_RATE = 48000  # standard WebRTC audio clock rate
 FRAME_MS = 20
 SAMPLES_PER_FRAME = OUTPUT_SAMPLE_RATE * FRAME_MS // 1000  # 960
 
 
-class XAIAudioTrack(MediaStreamTrack):
+class GeminiAudioTrack(MediaStreamTrack):
     kind = "audio"
 
-    def __init__(self, session: XAIVoiceSession, source_rate: int = 24000):
+    def __init__(self, session: GeminiVoiceSession, source_rate: int = 24000):
         super().__init__()
         self._session = session
         self._source_rate = source_rate
@@ -75,11 +75,10 @@ class XAIAudioTrack(MediaStreamTrack):
                 break
 
             if raw:
-                # Tell the session how much of the current item's audio has
-                # actually been handed off for playback (in xAI's own
-                # source-rate bytes), so it can tell xAI the right
-                # audio_end_ms if you interrupt mid-response.
-                self._session.mark_played(len(raw))
+                # Unlike xAI, Gemini's barge-in is entirely server-driven
+                # (serverContent.interrupted) -- no client-side "how much did
+                # you actually hear" bookkeeping to report back, so we just
+                # resample and queue for playback.
                 self._buffer.extend(self._to_output_rate(raw))
 
         data = bytes(self._buffer[:needed])

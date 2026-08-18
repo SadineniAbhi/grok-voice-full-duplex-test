@@ -1,43 +1,44 @@
 # Architecture
 
-A browser talks to xAI's Grok Voice Agent over WebRTC, even though Grok's
-API itself is WebSocket-only. This document covers how, and why each piece
-exists.
+A browser talks to Google's Gemini Live voice model over WebRTC, even
+though Gemini's API itself is WebSocket-only. This document covers how,
+and why each piece exists.
 
 ## One-line summary
 
-**Browser ⇄ WebRTC ⇄ FastAPI/aiortc backend ⇄ WebSocket ⇄ xAI Grok Voice
-Agent**, with the backend doing real-time PCM resampling in both
+**Browser ⇄ WebRTC ⇄ FastAPI/aiortc backend ⇄ WebSocket ⇄ Google Gemini
+Live API**, with the backend doing real-time PCM resampling in both
 directions and relaying non-audio events to the browser over a WebRTC
 data channel.
 
 ## Why a backend bridge exists at all
 
-xAI's voice model (`grok-voice-latest`) is exposed at
-`wss://api.x.ai/v1/realtime` — WebSocket only, OpenAI-Realtime-API
-compatible, no native WebRTC endpoint. The ask was a WebRTC UI, so
-something has to terminate WebRTC on one end and speak xAI's WebSocket
-protocol on the other. That's the backend's entire reason for existing —
-it is not a generic API gateway, it is specifically a protocol bridge for
-one call at a time.
+Gemini's voice model (`gemini-2.0-flash-live-001`, via the Live API) is
+exposed at
+`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
+— WebSocket only, its own `BidiGenerateContent` protocol, no native WebRTC
+endpoint. The ask was a WebRTC UI, so something has to terminate WebRTC on
+one end and speak Gemini's WebSocket protocol on the other. That's the
+backend's entire reason for existing — it is not a generic API gateway, it
+is specifically a protocol bridge for one call at a time.
 
 ## System diagram
 
 ```
-Browser                          Backend (FastAPI + aiortc)                xAI
---------                         ---------------------------               ---
+Browser                          Backend (FastAPI + aiortc)                Gemini
+--------                         ---------------------------               ------
 getUserMedia() mic  ──┐
                        │  WebRTC audio track
 RTCPeerConnection ─────┼──────────────────────►  RTCPeerConnection
   (offer/answer via                                 │
-   POST /offer)                                      ▼ resample to PCM16/24kHz
-                                              XAIVoiceSession (xai_bridge.py)
-                                                      │  input_audio_buffer.append
+   POST /offer)                                      ▼ resample to PCM16/16kHz
+                                              GeminiVoiceSession (gemini_bridge.py)
+                                                      │  realtime_input.media_chunks
                                                       ▼
-                                              wss://api.x.ai/v1/realtime ───► Grok Voice Agent
+                                              wss://generativelanguage.googleapis.com/... ───► Gemini Live model
                                                       ▲
-                                                      │  response.output_audio.delta
-                                              XAIAudioTrack (audio_track.py)
+                                                      │  serverContent.modelTurn (PCM16/24kHz)
+                                              GeminiAudioTrack (audio_track.py)
 <audio> element  ◄─────────────────────────────  resample to 48kHz, pace to real time
 "events" data channel  ◄────────────────────────  everything else (transcripts, tool
                                                     calls, errors, lifecycle)
@@ -68,21 +69,23 @@ FastAPI app, one Python process per deployment (not per call).
 
 | File | Responsibility |
 |---|---|
-| `main.py` | `POST /offer` signaling endpoint; wires everything together per call: creates the `RTCPeerConnection`, the `XAIVoiceSession`, the outbound `XAIAudioTrack`, and the mic→xAI forwarding task. Also `GET /health`, `GET /ice-servers`. |
-| `xai_bridge.py` | Owns exactly one WebSocket connection to xAI. Sends `session.update`/`input_audio_buffer.append`; splits incoming events into an audio queue (`response.output_audio.delta`) and an "everything else" queue (transcripts, tool calls, errors) for the data channel. |
-| `audio_track.py` | A custom aiortc `MediaStreamTrack` that drains xAI's PCM16 audio queue, resamples 24kHz → 48kHz, and paces frames to wall-clock time (20ms/frame) so aiortc's RTP sender doesn't get a burst — WebRTC audio has to arrive from the track at roughly real-time cadence, unlike a normal API response. |
+| `main.py` | `POST /offer` signaling endpoint; wires everything together per call: creates the `RTCPeerConnection`, the `GeminiVoiceSession`, the outbound `GeminiAudioTrack`, and the mic→Gemini forwarding task. Also `GET /health`, `GET /ice-servers`. |
+| `gemini_bridge.py` | Owns exactly one WebSocket connection to Gemini. Sends `setup`/`realtime_input.media_chunks`; splits incoming events into an audio queue (`serverContent.modelTurn.parts[].inlineData`) and an "everything else" queue (transcripts, tool calls, errors) for the data channel. |
+| `audio_track.py` | A custom aiortc `MediaStreamTrack` that drains Gemini's PCM16 audio queue, resamples 24kHz → 48kHz, and paces frames to wall-clock time (20ms/frame) so aiortc's RTP sender doesn't get a burst — WebRTC audio has to arrive from the track at roughly real-time cadence, unlike a normal API response. |
 
 ICE servers are a hardcoded constant (`ICE_SERVERS` in `main.py`) rather
 than their own module right now — see "STUN only, no TURN" below.
 
-**Why the audio needs resampling at all:** xAI speaks PCM16 at 24kHz
-(configurable, 24kHz is its default); WebRTC's standard audio clock rate
-is 48kHz. Both directions of the bridge — mic-in and speech-out — convert
-between the two using `av.AudioResampler` (PyAV).
+**Why the audio needs resampling at all, and why it's asymmetric:**
+Gemini Live requires PCM16 at 16kHz on the way in and always sends PCM16
+at 24kHz back out — two different, Google-mandated rates, unlike xAI's
+single symmetric rate. WebRTC's standard audio clock rate is 48kHz. Both
+directions of the bridge — mic-in (→16kHz) and speech-out (24kHz→48kHz) —
+convert using `av.AudioResampler` (PyAV).
 
 **State model:** each `POST /offer` call spins up one `RTCPeerConnection`
-+ one `XAIVoiceSession` (one WebSocket to xAI) that both live for exactly
-the duration of that call, then get torn down together on
++ one `GeminiVoiceSession` (one WebSocket to Gemini) that both live for
+exactly the duration of that call, then get torn down together on
 `connectionstatechange` → `failed`/`closed`/`disconnected`. There's no
 session pooling or reuse across calls — this is deliberately the simplest
 thing that works for a POC, not something built to hold many concurrent
@@ -90,7 +93,7 @@ calls efficiently.
 
 ### External services
 
-- **xAI Grok Voice Agent** — the actual model. Reached over WebSocket
+- **Google Gemini Live API** — the actual model. Reached over WebSocket
   only; the backend is its only client, never the browser.
 - **STUN** — Google's public STUN server, hardcoded. No TURN relay is
   configured right now (see "STUN only, no TURN" in `README.md`), so this
@@ -107,24 +110,26 @@ calls efficiently.
 2. Browser calls `getUserMedia`, builds an `RTCPeerConnection`, opens an
    `"events"` data channel, creates an SDP offer.
 3. Browser `POST /offer`s that SDP. Backend, in one handler:
-   - opens the WebSocket to xAI and sends `session.update` (voice,
-     instructions, `turn_detection: server_vad`, audio format);
+   - opens the WebSocket to Gemini and sends `setup` (voice, system
+     instruction, transcription flags, audio format implied by the
+     model's fixed rates);
    - creates its own `RTCPeerConnection`, registers the mic-forwarding
      coroutine on `pc.on("track")` and the event-relay coroutine on
      `pc.on("datachannel")`;
-   - adds an `XAIAudioTrack` as the outbound track;
+   - adds a `GeminiAudioTrack` as the outbound track;
    - answers the SDP offer and returns it.
 4. ICE negotiation happens in parallel/after signaling — both sides
    gather and test candidate pairs (host, STUN-reflexive — no relay
    candidates right now, see below) until one connects.
-5. Once connected: mic audio flows browser → backend → resampled →
-   `input_audio_buffer.append` → xAI, continuously, for the whole call.
-   xAI's spoken replies flow the reverse path. Everything else xAI sends
-   (transcripts, tool calls, turn lifecycle, errors) goes out over the
-   `"events"` data channel as JSON, rendered live in the UI.
+5. Once connected: mic audio flows browser → backend → resampled to
+   16kHz → `realtime_input.media_chunks` → Gemini, continuously, for the
+   whole call. Gemini's spoken replies (24kHz) flow the reverse path.
+   Everything else Gemini sends (transcripts, turn lifecycle, errors)
+   goes out over the `"events"` data channel as JSON, rendered live in
+   the UI.
 6. Either side disconnecting (tab closed, network drop, etc.) fires
    `connectionstatechange`, which tears down both the `RTCPeerConnection`
-   and the xAI WebSocket together.
+   and the Gemini WebSocket together.
 
 ## Deployment topology
 
@@ -147,17 +152,17 @@ unit; `fly.toml` is just Fly's dialect for describing how to run them.
 ## Deliberate non-goals (POC scope)
 
 - **No horizontal scaling story.** Each call pins one Python process's
-  event loop for its duration (mic resampling loop, xAI recv loop, audio
-  pacing loop). Running many concurrent calls means running multiple
-  backend instances behind a normal load balancer — there's no
+  event loop for its duration (mic resampling loop, Gemini recv loop,
+  audio pacing loop). Running many concurrent calls means running
+  multiple backend instances behind a normal load balancer — there's no
   cross-instance session sharing, and nothing here manages that for you.
 - **No session resumption or reconnect logic.** A dropped WebSocket to
-  xAI or a dropped `RTCPeerConnection` just ends the call. xAI's API
-  supports resumption (`resumption.enabled` + `conversation_id`); it's
-  not wired up here.
-- **No barge-in/interruption handling beyond what `server_vad` gives for
-  free.** No explicit `response.cancel` on user speech during assistant
-  playback.
-- **Auth is server-side only.** The backend holds `XAI_API_KEY` directly;
-  the browser never sees it, and there's no ephemeral-token flow to swap
-  in (not needed, since the browser never talks to xAI directly).
+  Gemini or a dropped `RTCPeerConnection` just ends the call. The Live
+  API supports session resumption; it's not wired up here.
+- **Barge-in relies entirely on Gemini's default server-side VAD.** No
+  tuning of VAD sensitivity, no manual interruption/cancellation path —
+  `serverContent.interrupted` is trusted as-is (see `gemini_bridge.py`).
+- **Auth is server-side only.** The backend holds `GEMINI_API_KEY`
+  directly; the browser never sees it, and there's no ephemeral-token flow
+  to swap in (not needed, since the browser never talks to Gemini
+  directly).
