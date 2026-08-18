@@ -13,7 +13,7 @@ data channel.
 
 ## Why a backend bridge exists at all
 
-Gemini's voice model (`gemini-2.0-flash-live-001`, via the Live API) is
+Gemini's voice model (`gemini-3.1-flash-live-preview`, via the Live API) is
 exposed at
 `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
 — WebSocket only, its own `BidiGenerateContent` protocol, no native WebRTC

@@ -35,8 +35,8 @@ This class owns exactly one voice session (= one WebRTC caller). It:
     data channel.
 
 NOTE: this is a proof-of-concept written against Gemini's published docs as
-of Aug 2026. The Live API (model names especially -- e.g. `gemini-2.0-
-flash-live-001`) moves fast; if the exact event/field names or model id
+of Aug 2026. The Live API (model names especially -- e.g. `gemini-3.1-
+flash-live-preview`) moves fast; if the exact event/field names or model id
 have shifted since, check `_recv_loop` below and `GEMINI_LIVE_MODEL` against
 the current docs first.
 """
@@ -54,7 +54,7 @@ import websockets
 logger = logging.getLogger("gemini_bridge")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "models/gemini-2.0-flash-live-001")
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "models/gemini-3.1-flash-live-preview")
 GEMINI_LIVE_URL = os.environ.get(
     "GEMINI_LIVE_URL",
     "wss://generativelanguage.googleapis.com/ws/"

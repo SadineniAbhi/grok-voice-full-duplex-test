@@ -1,7 +1,7 @@
 # Gemini Full-Duplex Voice — WebRTC POC
 
 A minimal proof of concept that lets a browser talk to Google's **Gemini
-Live API** (full-duplex speech-to-speech, e.g. `gemini-2.0-flash-live-001`)
+Live API** (full-duplex speech-to-speech, e.g. `gemini-3.1-flash-live-preview`)
 over **WebRTC**.
 
 ## Why there's a backend bridge at all

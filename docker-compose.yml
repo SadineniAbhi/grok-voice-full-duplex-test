@@ -5,7 +5,7 @@ services:
       - "8000:8000"
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY:?set GEMINI_API_KEY in your .env}
-      - GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-models/gemini-2.0-flash-live-001}
+      - GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-models/gemini-3.1-flash-live-preview}
       - GEMINI_LIVE_URL=${GEMINI_LIVE_URL:-wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent}
     restart: unless-stopped
 
